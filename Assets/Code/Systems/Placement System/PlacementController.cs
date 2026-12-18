@@ -5,148 +5,168 @@ public class PlacementController : MonoBehaviour
     [SerializeField] private Camera mainCamera;
     [Tooltip("Everything the cursor ray can hit (scene surfaces + placed objects). Must NOT include the Ghost layer.")]
     [SerializeField] private LayerMask placeableLayerMask;
-    [Tooltip("Everything that blocks placement (usually the same as above). Must NOT include the Ghost layer.")]
+    [Tooltip("Everything that blocks placement: walls, floors, roofs AND placed objects. Must NOT include the Ghost layer.")]
     [SerializeField] private LayerMask blockMask;
 
+    [Header("Behaviour")]
+    [Tooltip("ON: the same object stays selected after placing. OFF: selection is cleared after each placement.")]
+    [SerializeField] private bool keepPlacingSameObject = false;
+    [Tooltip("Surfaces steeper than this (degrees from up) are treated as walls: objects hang upright on them.")]
+    [SerializeField] private float wallAngle = 60f;
+
     [Header("Debug")]
+    [SerializeField] private PlaceableObjectSO testPlaceable;
     [SerializeField] private bool showDebugLogs = true;
+    [Tooltip("Logs everything the footprint touches every time you click, even when placement is blocked")]
+    [SerializeField] private bool logOverlapsOnClick = false;
     [SerializeField] private bool hasObjectSelected;
 
-    private PlaceableObjectSO placeableObjectData;
-    private PlaceableGhost ghost;
-    private RaycastHit hit;
-    private bool canPlace;
-
-    private Quaternion lastVisualRotation = Quaternion.identity; // carried between objects
+    private PlacementContext context;
+    private PlacementMode currentMode;
+    private PlaceableObjectSO currentData;
 
     private GameplayMenuScreen gameplayMenuScreen;
     private InputSystem inputSystem;
 
     private void Start()
     {
-        if (InputSystem.Instance == null || UISystem.Instance == null)
-            return;
-
-        gameplayMenuScreen = UISystem.Instance.GetScreen<GameplayMenuScreen>();
-        if (gameplayMenuScreen == null)
+        if (InputSystem.Instance == null)
         {
-            Logger.Warning(showDebugLogs, "PlacementController", "Failed to find the gameplay menu!", this);
+            Logger.Warning(showDebugLogs, "PlacementController", "InputSystem.Instance is null!", this);
             return;
         }
 
         mainCamera = Camera.main;
         inputSystem = InputSystem.Instance;
 
+        context = new PlacementContext { Host = this };
+
+        // The UI is optional, so a missing menu doesn't stop the test object from working
+        if (UISystem.Instance != null)
+            gameplayMenuScreen = UISystem.Instance.GetScreen<GameplayMenuScreen>();
+
+        if (gameplayMenuScreen == null)
+            Logger.Warning(showDebugLogs, "PlacementController", "Failed to find the gameplay menu!", this);
+
         SubscribeToEvents();
+
+        if (testPlaceable != null)
+            HandleObjectSelected(testPlaceable);
     }
 
     private void SubscribeToEvents()
     {
-        if (gameplayMenuScreen == null || inputSystem == null)
-            return;
+        if (gameplayMenuScreen != null)
+            gameplayMenuScreen.OnObjectSelected += HandleObjectSelected;
 
-        gameplayMenuScreen.OnObjectSelected += HandleObjectSelected;
-        inputSystem.OnRotatePerformed += HandleObjectRotated;
-        inputSystem.OnClickPerformed += HandlePlacePerformed;
-        inputSystem.OnReturnPressed += ClearSelection;
+        if (inputSystem != null)
+        {
+            inputSystem.OnRotatePerformed += HandleObjectRotated;
+            inputSystem.OnClickPerformed += HandlePlacePerformed;
+            inputSystem.OnReturnPressed += HandleReturnPressed;
+        }
     }
 
     private void UnsubscribeToEvents()
     {
-        gameplayMenuScreen.OnObjectSelected -= HandleObjectSelected;
-        inputSystem.OnRotatePerformed -= HandleObjectRotated;
-        inputSystem.OnClickPerformed -= HandlePlacePerformed;
-        inputSystem.OnReturnPressed -= ClearSelection;
+        if (gameplayMenuScreen != null)
+            gameplayMenuScreen.OnObjectSelected -= HandleObjectSelected;
+
+        if (inputSystem != null)
+        {
+            inputSystem.OnRotatePerformed -= HandleObjectRotated;
+            inputSystem.OnClickPerformed -= HandlePlacePerformed;
+            inputSystem.OnReturnPressed -= HandleReturnPressed;
+        }
     }
 
     private void OnDestroy()
     {
-        if (gameplayMenuScreen == null || inputSystem == null)
-            return;
-
         UnsubscribeToEvents();
+        currentMode?.End();
     }
 
     private void Update()
     {
-        if (inputSystem == null || mainCamera == null || !hasObjectSelected || ghost == null)
+        if (inputSystem == null || mainCamera == null || currentMode == null)
             return;
 
-        UpdateObjectPreview();
+        currentMode.Tick(inputSystem.LookInput);
     }
 
+    /// Copies the inspector values into the context, so changing them while playing still works.
+    private void SyncContext()
+    {
+        context.Camera = mainCamera;
+        context.PlaceableLayerMask = placeableLayerMask;
+        context.BlockMask = blockMask;
+        context.WallAngle = wallAngle;
+        context.ShowDebugLogs = showDebugLogs;
+        context.LogOverlapsOnClick = logOverlapsOnClick;
+    }
+
+    /// <summary>
+    /// Selects an object: asks its data which placement mode to use and starts it.
+    /// Used by the UI and by the test object.
+    /// </summary>
     private void HandleObjectSelected(PlaceableObjectSO data)
     {
+        if (data == null || context == null)
+            return;
+
         ClearSelection();
+        SyncContext();
 
-        placeableObjectData = data;
+        PlacementMode mode = data.CreatePlacementMode(context);
+        if (!mode.Begin())
+            return;
+
+        currentMode = mode;
+        currentData = data;
         hasObjectSelected = true;
-
-        ghost = Instantiate(data.GhostObjectPrefab).GetComponent<PlaceableGhost>();
-        ghost.VisualLocalRotation = lastVisualRotation;
-        ghost.gameObject.SetActive(false); // shown once the cursor hits a surface
+        Logger.Debug(showDebugLogs, "PlacementController", $"Object selected {data.name} ({mode.GetType().Name})");
     }
 
     private void ClearSelection()
     {
-        if (ghost != null) Destroy(ghost.gameObject);
-        ghost = null;
-        placeableObjectData = null;
+        currentMode?.End();
+        currentMode = null;
+        currentData = null;
         hasObjectSelected = false;
-        canPlace = false;
     }
 
     private void HandleObjectRotated()
     {
-        if (ghost == null || !placeableObjectData.CanRotate) return;
-
-        ghost.Rotate90(1);
-        lastVisualRotation = ghost.VisualLocalRotation;
+        currentMode?.Rotate();
     }
 
     private void HandlePlacePerformed()
     {
-        if (ghost == null || !canPlace) return;
+        if (currentMode == null)
+            return;
 
-        // Root rotation (aligned to surface) combined with the 90° child rotation
-        Quaternion rot = ghost.transform.rotation * ghost.VisualLocalRotation;
-        Instantiate(placeableObjectData.ObjectPrefab, ghost.transform.position, rot);
-        ClearSelection();
+        // false = rejected, or the mode still needs more input (e.g. the second anchor)
+        if (!currentMode.Confirm())
+            return;
 
-        // Ghost stays active so the player can keep placing the same object.
-        // Call ClearSelection() here instead if you want one placement per selection.
-    }
+        Logger.Debug(showDebugLogs, "PlacementController", $"Placed {currentData.name}");
 
-
-    private void UpdateObjectPreview()
-    {
-        Ray ray = mainCamera.ScreenPointToRay(inputSystem.LookInput);
-
-        if (!Physics.Raycast(ray, out hit, 200f, placeableLayerMask, QueryTriggerInteraction.Ignore))
+        if (keepPlacingSameObject)
         {
-            ghost.gameObject.SetActive(false);
-            canPlace = false;
+            PlaceableObjectSO data = currentData;
+            HandleObjectSelected(data);   // fresh ghost, rotation is kept by the context
             return;
         }
 
-        ghost.gameObject.SetActive(true);
-
-        // Stable alignment: up = surface normal, forward = world forward flattened onto the surface
-        Vector3 fwd = Vector3.ProjectOnPlane(Vector3.forward, hit.normal);
-        if (fwd.sqrMagnitude < 0.001f)
-            fwd = Vector3.ProjectOnPlane(Vector3.right, hit.normal);
-
-        Quaternion align = Quaternion.LookRotation(fwd.normalized, hit.normal);
-        ghost.transform.SetPositionAndRotation(hit.point, align);
-
-        // Validation: the ghost always follows the cursor, only the color changes
-        bool layerOk = IsInPlaceableLayers(hit.collider.gameObject.layer);
-        bool slopeOk = placeableObjectData.AcceptsSlope(Vector3.Angle(hit.normal, Vector3.up));
-        bool spaceOk = layerOk && slopeOk && ghost.CheckSpace(blockMask);
-
-        canPlace = layerOk && slopeOk && spaceOk;
-        ghost.SetValid(canPlace);
+        ClearSelection();
     }
 
-    private bool IsInPlaceableLayers(int layer) => (placeableObjectData.ObjectPlaceableLayers.value & (1 << layer)) != 0;
+    private void HandleReturnPressed()
+    {
+        // A mode with several steps goes back one step first, the next press drops the selection
+        if (currentMode != null && currentMode.StepBack())
+            return;
+
+        ClearSelection();
+    }
 }

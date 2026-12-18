@@ -129,6 +129,7 @@ public class InputSystem : MonoBehaviour
     {
         if (context.performed)
         {
+            Logger.Debug(showDebugLogs, "InputSystem", "Rotating!");
             OnRotatePerformed?.Invoke();
         }
     }
